@@ -192,6 +192,17 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
     return Array.from(new Set(students.map(s => s.className))).sort();
   }, [classes, students]);
 
+  // O(1) jumlah siswa per kelas untuk mencegah filter berulang pada setiap render
+  const classStudentCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of students) {
+      if (s?.className) {
+        counts.set(s.className, (counts.get(s.className) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [students]);
+
   // High-performance O(1) index map for instantaneous student lookup during rapid scanning
   const studentLookupMap = useMemo(() => {
     const map = new Map<string, Student>();
@@ -312,87 +323,100 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
   }, []);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [isStartingCamera, setIsStartingCamera] = useState<boolean>(false);
   const [activeCameraId, setActiveCameraId] = useState<string>('');
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>(() => isMobileDevice ? 'environment' : 'user');
   const [isMirrorMode, setIsMirrorMode] = useState<boolean>(!isMobileDevice);
   const [cameras, setCameras] = useState<Array<{ id: string; label: string }>>([]);
 
   const html5QrCodeRef = useRef<Html5Qrcode | null>(null);
+  const isStartingRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const handleQrCodeDecodedRef = useRef<(decodedText: string) => void>(() => {});
   const lastScanDebounceRef = useRef<{ code: string; timestamp: number }>({ code: '', timestamp: 0 });
   // Smart Scan Debounce: Cooldown 3 detik per student ID mencegah scan ganda tanpa freeze kamera
   const studentCooldownMapRef = useRef<Map<string, number>>(new Map());
   const qrRegionId = "html5qr-code-full-region";
 
-  // Check available cameras and configure default
-  useEffect(() => {
-    Html5Qrcode.getCameras()
-      .then((devices) => {
-        if (devices && devices.length > 0) {
-          // Filter out secondary front cameras on mobile
-          const filtered = devices.filter(d => {
-            const labelLower = (d.label || '').toLowerCase();
-            if (isMobileDevice && labelLower.includes('camera 2') && (labelLower.includes('front') || labelLower.includes('depan'))) {
-              return false;
-            }
-            return true;
-          });
+  // Enumerasi daftar kamera secara pasif (TANPA membuka hardware kamera / getUserMedia)
+  // Menghindari konflik lock hardware kamera saat pengguna langsung menekan tombol "Aktifkan Kamera"
+  const refreshAvailableCamerasPassive = useCallback(async (preserveActiveId: boolean = true) => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const allDevices = await navigator.mediaDevices.enumerateDevices();
+      if (!isMountedRef.current) return;
 
-          // Prioritize back camera for mobile phones, webcam for laptops/desktops
-          const defaultCam = isMobileDevice
-            ? (filtered.find(d => {
-                const labelLower = (d.label || '').toLowerCase();
-                return (
-                  labelLower.includes('camera 0') ||
-                  labelLower.includes('back') ||
-                  labelLower.includes('rear') ||
-                  labelLower.includes('belakang') ||
-                  labelLower.includes('environment')
-                );
-              }) || filtered.find(d => {
-                const labelLower = (d.label || '').toLowerCase();
-                return !labelLower.includes('front') && !labelLower.includes('depan') && !labelLower.includes('user');
-              }) || filtered[0])
-            : (filtered.find(d => {
-                const labelLower = (d.label || '').toLowerCase();
-                return (
-                  labelLower.includes('webcam') ||
-                  labelLower.includes('integrated') ||
-                  labelLower.includes('front') ||
-                  labelLower.includes('user') ||
-                  labelLower.includes('camera')
-                );
-              }) || filtered[0]);
+      const videoInputs = allDevices.filter(d => d.kind === 'videoinput' && d.deviceId);
+      if (videoInputs.length === 0) return;
 
-          const formattedCameras = filtered.map(d => {
-            const labelLower = (d.label || '').toLowerCase();
-            let displayLabel = d.label || `Kamera ${d.id}`;
-            if (labelLower.includes('camera 0') || labelLower.includes('back') || labelLower.includes('rear') || labelLower.includes('environment') || labelLower.includes('belakang')) {
-              displayLabel = isMobileDevice ? `📷 Kamera Belakang` : `📷 Kamera Laptop / Webcam`;
-            } else if (labelLower.includes('front') || labelLower.includes('depan') || labelLower.includes('user') || labelLower.includes('camera 1') || labelLower.includes('camera 2')) {
-              displayLabel = isMobileDevice ? `🤳 Kamera Depan` : `📷 Webcam Laptop`;
-            } else if (labelLower.includes('integrated') || labelLower.includes('webcam')) {
-              displayLabel = `📷 Webcam Laptop (${d.label})`;
-            }
-            return {
-              id: d.id,
-              label: displayLabel
-            };
-          });
-
-          setCameras(formattedCameras);
-          if (defaultCam) {
-            setActiveCameraId(defaultCam.id);
-          }
+      const filtered = videoInputs.filter(d => {
+        const labelLower = (d.label || '').toLowerCase();
+        if (isMobileDevice && labelLower.includes('camera 2') && (labelLower.includes('front') || labelLower.includes('depan'))) {
+          return false;
         }
-      })
-      .catch((err) => {
-        console.warn("Camera device detection info:", err);
+        return true;
       });
 
+      const defaultCam = isMobileDevice
+        ? (filtered.find(d => {
+            const labelLower = (d.label || '').toLowerCase();
+            return (
+              labelLower.includes('camera 0') ||
+              labelLower.includes('back') ||
+              labelLower.includes('rear') ||
+              labelLower.includes('belakang') ||
+              labelLower.includes('environment')
+            );
+          }) || filtered.find(d => {
+            const labelLower = (d.label || '').toLowerCase();
+            return !labelLower.includes('front') && !labelLower.includes('depan') && !labelLower.includes('user');
+          }) || filtered[0])
+        : (filtered.find(d => {
+            const labelLower = (d.label || '').toLowerCase();
+            return (
+              labelLower.includes('webcam') ||
+              labelLower.includes('integrated') ||
+              labelLower.includes('front') ||
+              labelLower.includes('user') ||
+              labelLower.includes('camera')
+            );
+          }) || filtered[0]);
+
+      const formattedCameras = filtered.map((d, idx) => {
+        const labelLower = (d.label || '').toLowerCase();
+        let displayLabel = d.label || `Kamera ${idx + 1}`;
+        if (labelLower.includes('camera 0') || labelLower.includes('back') || labelLower.includes('rear') || labelLower.includes('environment') || labelLower.includes('belakang')) {
+          displayLabel = isMobileDevice ? `📷 Kamera Belakang` : `📷 Kamera Laptop / Webcam`;
+        } else if (labelLower.includes('front') || labelLower.includes('depan') || labelLower.includes('user') || labelLower.includes('camera 1') || labelLower.includes('camera 2')) {
+          displayLabel = isMobileDevice ? `🤳 Kamera Depan` : `📷 Webcam Laptop`;
+        } else if (labelLower.includes('integrated') || labelLower.includes('webcam')) {
+          displayLabel = `📷 Webcam Laptop (${d.label})`;
+        }
+        return {
+          id: d.deviceId,
+          label: displayLabel
+        };
+      });
+
+      setCameras(formattedCameras);
+      if (defaultCam) {
+        setActiveCameraId(prev => (preserveActiveId && prev ? prev : defaultCam.deviceId));
+      }
+    } catch (err) {
+      console.warn("Passive camera enumeration info:", err);
+    }
+  }, [isMobileDevice]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    // Cek daftar kamera secara pasif tanpa memicu getUserMedia (0ms hardware lock)
+    refreshAvailableCamerasPassive(false);
+
     return () => {
+      isMountedRef.current = false;
       stopCamera();
     };
-  }, [isMobileDevice]);
+  }, [refreshAvailableCamerasPassive]);
 
   // Auto-dismiss notification (aturan umum: hanya muncul selama tepat 2 detik, lalu otomatis tertutup secara halus)
   useEffect(() => {
@@ -420,22 +444,15 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
   }, [scanNotification?.timestamp]);
 
   const handleRequestPermissionAndStart = async () => {
-    setCameraError(null);
-    try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        // Explicitly trigger user-gesture permission request
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: isMobileDevice ? { facingMode: 'environment' } : true
-        });
-        stream.getTracks().forEach(t => t.stop());
-      }
-    } catch (e: any) {
-      console.warn("Direct getUserMedia test error:", e?.message || e);
-    }
-    await startCamera(activeCameraId, isMobileDevice ? 'environment' : 'user');
+    if (isStartingRef.current) return;
+    // Langsung panggil startCamera di dalam user-gesture agar hardware kamera hanya dibuka 1x (tanpa getUserMedia ganda)
+    await startCamera(activeCameraId || undefined, isMobileDevice ? 'environment' : 'user');
   };
 
   const startCamera = async (cameraId?: string, overrideFacingMode?: 'environment' | 'user') => {
+    if (isStartingRef.current) return;
+    isStartingRef.current = true;
+    setIsStartingCamera(true);
     setCameraError(null);
 
     try {
@@ -452,14 +469,19 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
         html5QrCodeRef.current = null;
       }
 
+      if (!isMountedRef.current) return;
+
       // Ensure DOM element is present
       const qrElement = document.getElementById(qrRegionId);
       if (!qrElement) {
         throw new Error("Elemen scanner tidak ditemukan di halaman");
       }
 
+      // Aktifkan BarcodeDetector native langsung pada constructor Html5Qrcode (tempat library membacanya)
+      const hasNativeBarcodeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
       const html5QrCode = new Html5Qrcode(qrRegionId, {
         formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+        useBarCodeDetectorIfSupported: true,
         verbose: false
       });
       html5QrCodeRef.current = html5QrCode;
@@ -472,53 +494,73 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
       const isFront = targetFacing === 'user' || !isMobileDevice;
       setIsMirrorMode(isFront);
 
-      // Preferred camera config with 720p sweet-spot resolution and continuous focus
-      let cameraConfig: any = isMobileDevice 
-        ? { 
-            facingMode: targetFacing,
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            focusMode: 'continuous'
-          } 
-        : { 
-            facingMode: 'user',
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
+      const explicitDeviceId = (cameraId && cameraId !== 'environment' && cameraId !== 'user')
+        ? cameraId
+        : (!isMobileDevice && activeCameraId ? activeCameraId : '');
+
+      // Parameter 1 html5-qrcode WAJIB berupa string deviceId atau objek tepat 1 key (facingMode/deviceId)
+      const primaryCameraIdOrConfig: string | { facingMode: string } = explicitDeviceId
+        ? explicitDeviceId
+        : { facingMode: targetFacing };
+
+      // Resolusi optimal (720p) agar sensor kamera HP/Laptop langsung menyala cepat tanpa negosiasi 4K yang lambat
+      const primaryVideoConstraints: MediaTrackConstraints = explicitDeviceId
+        ? {
+            deviceId: { exact: explicitDeviceId },
+            width: { ideal: 960, max: 1280 },
+            height: { ideal: 720, max: 960 }
+          }
+        : {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 960, max: 1280 },
+            height: { ideal: 720, max: 960 }
           };
 
-      if (cameraId && cameraId !== 'environment' && cameraId !== 'user') {
-        cameraConfig = { deviceId: cameraId };
-      } else if (!isMobileDevice && activeCameraId) {
-        cameraConfig = { deviceId: activeCameraId };
-      }
-
-      const qrConfig = {
-        fps: 30, // Ultra-fast 30 FPS rate for instant millisecond detection
+      const baseQrConfig = {
+        // 20 FPS untuk hardware BarcodeDetector (ringan), 12 FPS untuk software fallback agar UI tidak lag
+        fps: hasNativeBarcodeDetector ? 20 : 12,
         qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
           const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
-          const boxSize = Math.max(220, Math.floor(minEdge * 0.8));
+          const boxSize = Math.max(200, Math.floor(minEdge * 0.78));
           return { width: boxSize, height: boxSize };
         },
         aspectRatio: 1.0,
-        experimentalFeatures: {
-          useBarCodeDetectorIfSupported: true // Native hardware-accelerated BarcodeDetector API for 0-latency scanning
-        }
+      };
+
+      const onDecodedSuccess = (decodedText: string) => handleQrCodeDecodedRef.current(decodedText);
+
+      const applyContinuousFocusNonBlocking = () => {
+        try {
+          const videoEl = document.querySelector(`#${qrRegionId} video`) as HTMLVideoElement | null;
+          const track = (videoEl?.srcObject as MediaStream | null)?.getVideoTracks?.()?.[0];
+          const caps = track?.getCapabilities ? (track.getCapabilities() as any) : null;
+          if (track && caps?.focusMode && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+            track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] }).catch(() => {});
+          }
+        } catch {}
       };
 
       try {
         await html5QrCode.start(
-          cameraConfig,
-          qrConfig,
-          (decodedText) => handleQrCodeDecoded(decodedText),
+          primaryCameraIdOrConfig,
+          { ...baseQrConfig, videoConstraints: primaryVideoConstraints },
+          onDecodedSuccess,
           () => {}
         );
+        if (!isMountedRef.current) {
+          await html5QrCode.stop().catch(() => {});
+          return;
+        }
         setIsScanning(true);
         setFacingMode(targetFacing);
+        applyContinuousFocusNonBlocking();
+        // Perbarui label dropdown kamera secara pasif setelah izin diberikan (tanpa buka ulang kamera)
+        refreshAvailableCamerasPassive(true);
         return;
       } catch (firstErr: any) {
-        // If permission was denied by user or browser, stop immediately and don't retry constraints (avoid cascading permission popups & errors)
         const isPermDenied = firstErr?.name === 'NotAllowedError' || 
-          String(firstErr?.message || firstErr).toLowerCase().includes('permission denied');
+          String(firstErr?.message || firstErr).toLowerCase().includes('permission denied') ||
+          String(firstErr?.message || firstErr).toLowerCase().includes('notallowederror');
 
         if (isPermDenied) {
           console.warn("Camera permission was not granted by user or browser:", firstErr?.message || firstErr);
@@ -531,29 +573,31 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
           return;
         }
 
-        console.warn("Primary camera start failed, attempting fallback...", firstErr);
+        console.warn("Primary camera start failed, attempting minimal fallback...", firstErr);
 
-        // Fallback strategies tailored for laptop vs mobile
-        const fallbackConfigs = isMobileDevice
-          ? [{ facingMode: 'environment' }, { facingMode: 'user' }]
-          : [
-              { facingMode: 'user' },
-              ...(cameras[0]?.id ? [{ deviceId: cameras[0].id }] : []),
-              { facingMode: 'environment' }
-            ];
+        // Fallback ringkas tanpa videoConstraints khusus agar cepat terbuka pada perangkat/webcam lama
+        const fallbackConfigs: Array<string | { facingMode: 'environment' | 'user' }> = isMobileDevice
+          ? [{ facingMode: targetFacing }, { facingMode: targetFacing === 'environment' ? 'user' : 'environment' }]
+          : [{ facingMode: 'user' }, { facingMode: 'environment' }];
 
         for (const cfg of fallbackConfigs) {
+          if (!isMountedRef.current) return;
           try {
             await html5QrCode.start(
               cfg,
-              qrConfig,
-              (decodedText) => handleQrCodeDecoded(decodedText),
+              baseQrConfig,
+              onDecodedSuccess,
               () => {}
             );
+            if (!isMountedRef.current) {
+              await html5QrCode.stop().catch(() => {});
+              return;
+            }
             setIsScanning(true);
-            const resolvedFacing = (cfg as any).facingMode || (isMobileDevice ? 'environment' : 'user');
+            const resolvedFacing = typeof cfg === 'object' ? cfg.facingMode : (isMobileDevice ? 'environment' : 'user');
             setFacingMode(resolvedFacing);
             setIsMirrorMode(resolvedFacing === 'user' || !isMobileDevice);
+            refreshAvailableCamerasPassive(true);
             return;
           } catch (fallbackErr: any) {
             const isFPermDenied = fallbackErr?.name === 'NotAllowedError' || 
@@ -569,6 +613,7 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
             }
           }
         }
+        throw firstErr;
       }
     } catch (err: any) {
       console.warn("Camera start ended with warning:", err?.message || err);
@@ -586,12 +631,20 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
       } else if (err?.name === 'NotReadableError') {
         errMsg = "Kamera/Webcam sedang digunakan oleh aplikasi lain (seperti Zoom/Meet). Tutup aplikasi lain lalu coba lagi.";
       }
-      setCameraError(errMsg);
-      setIsScanning(false);
+      if (isMountedRef.current) {
+        setCameraError(errMsg);
+        setIsScanning(false);
+      }
+    } finally {
+      isStartingRef.current = false;
+      if (isMountedRef.current) {
+        setIsStartingCamera(false);
+      }
     }
   };
 
   const handleFlipCamera = async () => {
+    if (isStartingRef.current) return;
     if (cameras.length > 1) {
       const currentIndex = cameras.findIndex(c => c.id === activeCameraId);
       const nextIndex = (currentIndex + 1) % cameras.length;
@@ -621,8 +674,12 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
       } catch (err) {
         console.warn("Error stopping scanner:", err);
       }
+      html5QrCodeRef.current = null;
     }
-    setIsScanning(false);
+    if (isMountedRef.current) {
+      setIsScanning(false);
+      setIsStartingCamera(false);
+    }
   };
 
   const handleQrCodeDecoded = (decodedText: string) => {
@@ -702,6 +759,7 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
       });
     }
   };
+  handleQrCodeDecodedRef.current = handleQrCodeDecoded;
 
   const processAttendanceForStudent = (student: Student) => {
     const now = new Date();
@@ -1500,18 +1558,20 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                 {isScanning && (
                   <button
                     type="button"
+                    disabled={isStartingCamera}
                     onClick={handleFlipCamera}
-                    className="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2.5 py-1.5 rounded-xl text-xs border border-slate-200 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold px-2.5 py-1.5 rounded-xl text-xs border border-slate-200 transition-colors cursor-pointer"
                     title="Ganti Kamera Depan / Belakang"
                   >
                     <SwitchCamera className="w-3.5 h-3.5 text-indigo-600" />
-                    <span className="hidden sm:inline">Ganti Kamera</span>
+                    <span className="hidden sm:inline">{isStartingCamera ? 'Mengganti...' : 'Ganti Kamera'}</span>
                   </button>
                 )}
 
                 {cameras.length > 1 && isScanning && (
                   <select
                     value={activeCameraId}
+                    disabled={isStartingCamera}
                     onChange={(e) => {
                       const newCamId = e.target.value;
                       setActiveCameraId(newCamId);
@@ -1527,7 +1587,7 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                       setIsMirrorMode(Boolean(isFront));
                       startCamera(newCamId, nextFacing);
                     }}
-                    className="bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-2.5 py-1 text-xs font-semibold"
+                    className="bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-2.5 py-1 text-xs font-semibold disabled:opacity-50"
                   >
                     {cameras.map(c => (
                       <option key={c.id} value={c.id}>{c.label}</option>
@@ -1538,8 +1598,9 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                 {isScanning && (
                   <button
                     type="button"
+                    disabled={isStartingCamera}
                     onClick={() => stopCamera()}
-                    className="bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold px-2.5 py-1.5 rounded-xl text-xs transition-colors cursor-pointer border border-rose-200"
+                    className="bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 font-bold px-2.5 py-1.5 rounded-xl text-xs transition-colors cursor-pointer border border-rose-200"
                   >
                     Matikan Kamera
                   </button>
@@ -1580,20 +1641,36 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
               {!isScanning && !cameraError && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-slate-900/95">
                   <div className="w-16 h-16 rounded-2xl bg-indigo-500/10 flex items-center justify-center mb-3 ring-1 ring-indigo-500/30">
-                    <ScanLine className="w-8 h-8 text-indigo-400" />
+                    {isStartingCamera ? (
+                      <RotateCw className="w-8 h-8 text-indigo-400 animate-spin" />
+                    ) : (
+                      <ScanLine className="w-8 h-8 text-indigo-400" />
+                    )}
                   </div>
-                  <h3 className="text-white font-bold text-base">Kamera Sedang Nonaktif</h3>
+                  <h3 className="text-white font-bold text-base">
+                    {isStartingCamera ? 'Menyiapkan Kamera...' : 'Kamera Sedang Nonaktif'}
+                  </h3>
                   <p className="text-slate-400 text-xs mt-1 max-w-xs leading-relaxed">
-                    {isMobileDevice 
-                      ? 'Klik tombol "Aktifkan Kamera Sekarang" di bawah ini atau gunakan daftar simulasi siswa di bawah.'
-                      : 'Klik tombol "Aktifkan Kamera Laptop / Webcam" di bawah ini atau gunakan daftar simulasi siswa di bawah.'}
+                    {isStartingCamera
+                      ? 'Mohon tunggu sebentar, sedang menghubungkan ke perangkat kamera Anda.'
+                      : isMobileDevice 
+                        ? 'Klik tombol "Aktifkan Kamera Sekarang" di bawah ini atau gunakan daftar simulasi siswa di bawah.'
+                        : 'Klik tombol "Aktifkan Kamera Laptop / Webcam" di bawah ini atau gunakan daftar simulasi siswa di bawah.'}
                   </p>
                   <button
+                    type="button"
+                    disabled={isStartingCamera}
                     onClick={() => handleRequestPermissionAndStart()}
-                    className="mt-4 bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 shadow-md cursor-pointer"
+                    className="mt-4 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-600/60 disabled:cursor-wait text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 shadow-md cursor-pointer transition-colors"
                   >
-                    <Camera className="w-4 h-4" />
-                    {isMobileDevice ? 'Aktifkan Kamera Sekarang' : 'Aktifkan Kamera Laptop / Webcam'}
+                    {isStartingCamera ? (
+                      <RotateCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Camera className="w-4 h-4" />
+                    )}
+                    {isStartingCamera
+                      ? 'Membuka Kamera...'
+                      : isMobileDevice ? 'Aktifkan Kamera Sekarang' : 'Aktifkan Kamera Laptop / Webcam'}
                   </button>
                 </div>
               )}
@@ -1611,16 +1688,20 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                   {/* Actions to recover */}
                   <div className="flex flex-col sm:flex-row items-center gap-2 mt-4 w-full max-w-sm">
                     <button
+                      type="button"
+                      disabled={isStartingCamera}
                       onClick={() => handleRequestPermissionAndStart()}
-                      className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3 py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md cursor-pointer transition-all"
+                      className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-bold px-3 py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md cursor-pointer transition-all"
                     >
-                      <Camera className="w-4 h-4" />
-                      {isMobileDevice ? 'Coba Buka Kamera Belakang' : '📷 Buka Kamera Laptop / Webcam'}
+                      {isStartingCamera ? <RotateCw className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
+                      {isStartingCamera ? 'Membuka Kamera...' : isMobileDevice ? 'Coba Buka Kamera Belakang' : '📷 Buka Kamera Laptop / Webcam'}
                     </button>
                     {isMobileDevice && (
                       <button
+                        type="button"
+                        disabled={isStartingCamera}
                         onClick={() => startCamera(undefined, 'user')}
-                        className="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold px-3 py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                        className="w-full bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-200 border border-slate-700 font-semibold px-3 py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
                       >
                         <SwitchCamera className="w-4 h-4" />
                         Coba Kamera Depan
@@ -1716,7 +1797,7 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                     <option value="ALL">Semua Kelas ({students.length})</option>
                     {classList.map((c) => (
                       <option key={c} value={c}>
-                        Kelas {c} ({students.filter(s => s.className === c).length})
+                        Kelas {c} ({classStudentCounts.get(c) || 0})
                       </option>
                     ))}
                   </select>
@@ -1756,6 +1837,8 @@ export const QRScannerView: React.FC<QRScannerViewProps> = ({
                       ? 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=300&auto=format&fit=crop&q=80'
                       : 'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?w=300&auto=format&fit=crop&q=80')}
                     alt={std.name}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     onError={(e) => {
                       (e.target as HTMLImageElement).src = std.gender === 'P'

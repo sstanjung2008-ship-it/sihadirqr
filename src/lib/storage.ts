@@ -16,6 +16,7 @@ import { db, doc, setDoc, getDoc, getDocs, collection, deleteDoc, onSnapshot, se
 import { 
   idbGet, 
   idbSet, 
+  idbDelete,
   getTodayDateKey, 
   enqueueAttendance, 
   enqueueAttendanceBatch, 
@@ -1648,10 +1649,19 @@ export async function readAllCloudDocumentsFast(): Promise<Map<string, CloudDocR
               );
             }
             const otherChunks = await Promise.all(chunkPromises);
-            const fullDataStr = (payload.data || '') + otherChunks.join('');
-            resultMap.set(key, { data: fullDataStr, updatedAt });
-            lastSavedStringCache[key] = fullDataStr;
-            setPersistedDocHash(key, computeFastHash(fullDataStr));
+            if (otherChunks.some(chunk => !chunk || chunk.trim().length === 0)) {
+              console.warn(`[Firestore Fast Read] Chunk tidak lengkap untuk ${key}, melewati hasil parsial.`);
+            } else {
+              const fullDataStr = (payload.data || '') + otherChunks.join('');
+              try {
+                JSON.parse(fullDataStr);
+                resultMap.set(key, { data: fullDataStr, updatedAt });
+                lastSavedStringCache[key] = fullDataStr;
+                setPersistedDocHash(key, computeFastHash(fullDataStr));
+              } catch {
+                console.warn(`[Firestore Fast Read] JSON chunk tidak valid untuk ${key}, dilewati.`);
+              }
+            }
           }
         }
       } catch {}
@@ -1990,81 +2000,435 @@ export function isDemoClass(c: SchoolClass): boolean {
   return false;
 }
 
-// Intelligent entity mergers to ensure no data is lost across multiple devices
-export function mergeStudentLists(local: Student[], cloud: Student[]): Student[] {
-  const isDemo = (s: Student) => DEMO_STUDENT_IDS.has(s.id) || (!!s.nisn && DEMO_STUDENT_NISNS.has(s.nisn.trim()));
-  const hasRealStudents = local.some(s => !isDemo(s)) || cloud.some(s => !isDemo(s));
+const INACTIVE_STUDENT_STATUSES = new Set([
+  'DELETED',
+  'ARCHIVED',
+  'NONAKTIF',
+  'NON_AKTIF',
+  'INACTIVE',
+  'LULUS',
+  'KELUAR',
+  'MUTASI',
+  'DROPOUT',
+]);
+
+/**
+ * Memvalidasi apakah objek siswa merupakan siswa aktif yang sah
+ * (menolak entri null/rusak, ghost record tanpa identitas, atau status terhapus/arsip/nonaktif).
+ */
+export function isActiveValidStudent(s: any): s is Student {
+  if (!s || typeof s !== 'object') return false;
+  const id = typeof s.id === 'string' ? s.id.trim() : '';
+  const nisn = typeof s.nisn === 'string' ? s.nisn.trim() : '';
+  const nis = typeof s.nis === 'string' ? s.nis.trim() : '';
+  if (!id && !nisn && !nis) return false;
+
+  if (s.isDeleted === true || s.deleted === true || Boolean(s.deletedAt)) return false;
+  if (s.isArchived === true || s.archived === true || Boolean(s.archivedAt)) return false;
+  if (s.isActive === false) return false;
+
+  if (typeof s.status === 'string') {
+    const normalizedStatus = s.status.trim().toUpperCase();
+    if (INACTIVE_STUDENT_STATUSES.has(normalizedStatus)) return false;
+  }
+
+  return true;
+}
+
+function getNormalizedNisnKey(nisn?: string): string {
+  const cleaned = String(nisn || '').replace(/\s+/g, '').trim();
+  if (!cleaned || cleaned === '-' || cleaned === '0') return '';
+  return cleaned.toLowerCase();
+}
+
+function isDemoStudentRecord(s: Student): boolean {
+  const cleanId = String(s.id || '').trim();
+  const cleanNisn = String(s.nisn || '').trim();
+  return DEMO_STUDENT_IDS.has(cleanId) || (!!cleanNisn && DEMO_STUDENT_NISNS.has(cleanNisn));
+}
+
+function mergeTwoStudentRecords(primary: Student, secondary: Student): Student {
+  const isPrimaryRealPhoto = !!primary.photoUrl && !primary.photoUrl.includes('unsplash.com');
+  const isSecondaryRealPhoto = !!secondary.photoUrl && !secondary.photoUrl.includes('unsplash.com');
+
+  let bestPhoto = primary.photoUrl || secondary.photoUrl || '';
+  if (isPrimaryRealPhoto && !isSecondaryRealPhoto) {
+    bestPhoto = primary.photoUrl;
+  } else if (!isPrimaryRealPhoto && isSecondaryRealPhoto) {
+    bestPhoto = secondary.photoUrl;
+  }
+
+  const isPrimaryCustomPass = !!primary.password && primary.password !== '123456';
+  const isSecondaryCustomPass = !!secondary.password && secondary.password !== '123456';
+
+  let bestPassword = primary.password || secondary.password;
+  if (isPrimaryCustomPass) {
+    bestPassword = primary.password;
+  } else if (isSecondaryCustomPass) {
+    bestPassword = secondary.password;
+  }
+
+  return {
+    ...secondary,
+    ...primary,
+    id: String(primary.id || secondary.id).trim(),
+    nisn: String(primary.nisn || secondary.nisn || '').trim(),
+    nis: String(primary.nis || secondary.nis || '').trim(),
+    name: (primary.name || secondary.name || '').trim(),
+    className: (primary.className || secondary.className || '').trim(),
+    classId: (primary.classId || secondary.classId || '').trim(),
+    parentName: primary.parentName || secondary.parentName || '',
+    parentPhone: primary.parentPhone || secondary.parentPhone || '',
+    address: primary.address || secondary.address || '',
+    birthPlaceDate: primary.birthPlaceDate || secondary.birthPlaceDate || '',
+    qrCode: primary.qrCode || secondary.qrCode || `STUDENT-${primary.nisn || secondary.nisn || primary.id}`,
+    photoUrl: bestPhoto,
+    password: bestPassword,
+  };
+}
+
+/**
+ * Deduplikasi ketat daftar siswa berdasarkan unique studentId (id) DAN NISN normalisasi.
+ * Otomatis menyaring data non-aktif/terhapus/arsip serta data demo ketika siswa asli sudah ada.
+ */
+export function deduplicateStudents(students: Student[]): Student[] {
+  if (!Array.isArray(students) || students.length === 0) return [];
+
+  const validOnly = students.filter(isActiveValidStudent);
+  if (validOnly.length === 0) return [];
+
+  const hasRealStudents = validOnly.some(s => !isDemoStudentRecord(s));
   const isDemoCleared = (typeof window !== 'undefined' && localStorage.getItem(DEMO_DATA_CLEARED_KEY) === 'true') || hasRealStudents;
+  const activePool = isDemoCleared ? validOnly.filter(s => !isDemoStudentRecord(s)) : validOnly;
 
-  // Once real students exist in local or cloud, demo students must never be preserved or resurrected!
-  const effectiveCloud = isDemoCleared ? cloud.filter(s => !isDemo(s)) : cloud;
-  const effectiveLocal = isDemoCleared ? local.filter(s => !isDemo(s)) : local;
+  const byCanonicalId = new Map<string, Student>();
+  const nisnToCanonicalId = new Map<string, string>();
 
-  const map = new Map<string, Student>();
-  
-  // 1. Index cloud items
-  effectiveCloud.forEach(s => {
-    const key = (s.nisn && s.nisn.trim()) || (s.nis && s.nis.trim()) || s.id;
-    if (key) map.set(key, { ...s });
-  });
+  for (const rawItem of activePool) {
+    const idKey = String(rawItem.id || '').trim();
+    const nisnKey = getNormalizedNisnKey(rawItem.nisn);
+    const fallbackKey = idKey || (nisnKey ? `nisn:${nisnKey}` : `nis:${String(rawItem.nis || '').trim()}`);
+    if (!fallbackKey) continue;
 
-  // 2. Merge local items
-  effectiveLocal.forEach(localItem => {
-    const key = (localItem.nisn && localItem.nisn.trim()) || (localItem.nis && localItem.nis.trim()) || localItem.id;
-    if (!key) return;
+    // Cek tabrakan berdasarkan studentId atau NISN yang sama
+    const existingKeyById = idKey && byCanonicalId.has(idKey) ? idKey : undefined;
+    const existingKeyByNisn = nisnKey ? nisnToCanonicalId.get(nisnKey) : undefined;
+    const matchedKey = existingKeyById || existingKeyByNisn;
 
-    if (map.has(key)) {
-      const cloudItem = map.get(key)!;
-      
-      // Determine best photo:
-      // A photo is considered real/custom if it is not empty and not a generic unsplash placeholder
-      const isCloudRealPhoto = !!cloudItem.photoUrl && !cloudItem.photoUrl.includes('unsplash.com');
-      const isLocalRealPhoto = !!localItem.photoUrl && !localItem.photoUrl.includes('unsplash.com');
-      
-      let bestPhoto = cloudItem.photoUrl || localItem.photoUrl;
-      if (isCloudRealPhoto && !isLocalRealPhoto) {
-        bestPhoto = cloudItem.photoUrl;
-      } else if (!isCloudRealPhoto && isLocalRealPhoto) {
-        bestPhoto = localItem.photoUrl;
-      } else if (isCloudRealPhoto && isLocalRealPhoto) {
-        bestPhoto = cloudItem.photoUrl || localItem.photoUrl;
-      }
+    const normalizedItem: Student = {
+      ...rawItem,
+      id: idKey || fallbackKey,
+      nisn: String(rawItem.nisn || '').trim(),
+      nis: String(rawItem.nis || '').trim(),
+      name: String(rawItem.name || '').trim(),
+      className: String(rawItem.className || '').trim(),
+      classId: String(rawItem.classId || '').trim(),
+    };
 
-      // Preserve custom password across devices:
-      // A custom password (defined, non-empty, and !== '123456') must never be wiped out by default/undefined values
-      const isCloudCustomPass = !!cloudItem.password && cloudItem.password !== '123456';
-      const isLocalCustomPass = !!localItem.password && localItem.password !== '123456';
-      
-      let bestPassword = cloudItem.password || localItem.password;
-      if (isCloudCustomPass) {
-        bestPassword = cloudItem.password;
-      } else if (isLocalCustomPass) {
-        bestPassword = localItem.password;
-      }
-
-      // Merge other properties gracefully
-      const merged: Student = {
-        ...localItem,
-        ...cloudItem,
-        name: cloudItem.name || localItem.name,
-        className: cloudItem.className || localItem.className,
-        classId: cloudItem.classId || localItem.classId,
-        parentName: cloudItem.parentName || localItem.parentName,
-        parentPhone: cloudItem.parentPhone || localItem.parentPhone,
-        address: cloudItem.address || localItem.address,
-        birthPlaceDate: cloudItem.birthPlaceDate || localItem.birthPlaceDate,
-        qrCode: cloudItem.qrCode || localItem.qrCode || `STUDENT-${localItem.nisn}`,
-        photoUrl: bestPhoto,
-        password: bestPassword,
-      };
-
-      map.set(key, merged);
+    if (matchedKey && byCanonicalId.has(matchedKey)) {
+      const existing = byCanonicalId.get(matchedKey)!;
+      // Record pertama yang sudah ada menjadi primary (khususnya saat urutan baru di depan), lalu dilengkapi dari duplikatnya
+      const merged = mergeTwoStudentRecords(existing, normalizedItem);
+      byCanonicalId.set(matchedKey, merged);
+      if (nisnKey) nisnToCanonicalId.set(nisnKey, matchedKey);
     } else {
-      map.set(key, { ...localItem });
+      byCanonicalId.set(fallbackKey, normalizedItem);
+      if (nisnKey) nisnToCanonicalId.set(nisnKey, fallbackKey);
     }
+  }
+
+  return Array.from(byCanonicalId.values());
+}
+
+/**
+ * Rekonsiliasi daftar siswa berbasis Cloud Firestore sebagai Authoritative Source of Truth.
+ * - Mencegah penggabungan aditif tak terbatas ([...local, ...cloud]) yang memicu inflasi phantom student.
+ * - Ketika cloudAuthoritative === true (default saat snapshot Cloud tersedia), entri lokal yang sudah
+ *   tidak ada di Cloud Firestore otomatis dibuang (purged).
+ * - Properti lokal yang valid (seperti foto non-placeholder atau password kustom jika kosong di Cloud)
+ *   tetap dipertahankan HANYA untuk siswa yang terverifikasi aktif di Cloud.
+ */
+export function mergeStudentLists(
+  local: Student[],
+  cloud: Student[],
+  options: { cloudAuthoritative?: boolean } = {}
+): Student[] {
+  const { cloudAuthoritative = true } = options;
+  const cleanCloud = deduplicateStudents(Array.isArray(cloud) ? cloud : []);
+  const cleanLocal = deduplicateStudents(Array.isArray(local) ? local : []);
+
+  if (!cloudAuthoritative) {
+    return cleanLocal;
+  }
+
+  // Indeks data lokal untuk memperkaya field opsional siswa yang memang masih aktif di Cloud
+  const localById = new Map<string, Student>();
+  const localByNisn = new Map<string, Student>();
+  for (const localItem of cleanLocal) {
+    const idKey = String(localItem.id || '').trim();
+    const nisnKey = getNormalizedNisnKey(localItem.nisn);
+    if (idKey) localById.set(idKey, localItem);
+    if (nisnKey) localByNisn.set(nisnKey, localItem);
+  }
+
+  // Bangun daftar final STRICTLY dari siswa aktif di Cloud Firestore (zero phantom resurrection)
+  const reconciled: Student[] = cleanCloud.map((cloudItem) => {
+    const idKey = String(cloudItem.id || '').trim();
+    const nisnKey = getNormalizedNisnKey(cloudItem.nisn);
+    const matchedLocal = (idKey ? localById.get(idKey) : undefined) || (nisnKey ? localByNisn.get(nisnKey) : undefined);
+
+    if (!matchedLocal) {
+      return { ...cloudItem };
+    }
+
+    // Cloud selalu menjadi primary (authoritative), lokal hanya melengkapi foto/password jika Cloud belum memilikinya
+    return mergeTwoStudentRecords(cloudItem, matchedLocal);
   });
 
-  return Array.from(map.values());
+  return deduplicateStudents(reconciled);
+}
+
+export interface StudentReconciliationResult {
+  success: boolean;
+  reconciled: boolean;
+  fromCache?: boolean;
+  localCountBefore: number;
+  cloudCount: number;
+  purgedCount: number;
+  purgedStudentIds: string[];
+  duplicatesRemoved: number;
+  lastSyncTime: string;
+  students: Student[];
+  message: string;
+}
+
+let lastStudentsCloudVerifiedAt = 0;
+let ongoingStudentReconcilePromise: Promise<StudentReconciliationResult> | null = null;
+const STUDENT_RECONCILE_COOLDOWN_MS = 60 * 1000; // 60 detik cooldown untuk mount otomatis agar hemat kuota read Spark
+
+function readRawLocalStudentsWithoutMutation(): Student[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(KEYS.STUDENTS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Memverifikasi & merekonsiliasi daftar siswa lokal (localStorage & IndexedDB) terhadap
+ * snapshot otoritatif Cloud Firestore (1x pembacaan dokumen, tanpa polling latar belakang).
+ * Otomatis menghapus (purge) cache siswa usang/phantom/duplikat agar Total Siswa selalu akurat.
+ */
+export async function reconcileStudentsWithCloud(
+  options: { force?: boolean } = {}
+): Promise<StudentReconciliationResult> {
+  const force = Boolean(options.force);
+  const nowMs = Date.now();
+  const formatTime = (ms: number) =>
+    new Date(ms).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+
+  if (ongoingStudentReconcilePromise) {
+    return ongoingStudentReconcilePromise;
+  }
+
+  // Hemat kuota Spark Free Tier: jika Cloud baru saja diverifikasi dalam 60 detik terakhir (mis. saat startup boot),
+  // cukup lakukan pembersihan deduplikasi lokal tanpa menambah operasi read Firestore.
+  if (!force && lastStudentsCloudVerifiedAt > 0 && nowMs - lastStudentsCloudVerifiedAt < STUDENT_RECONCILE_COOLDOWN_MS) {
+    const rawLocal = readRawLocalStudentsWithoutMutation();
+    const cleanLocal = deduplicateStudents(rawLocal);
+    const duplicatesRemoved = Math.max(0, rawLocal.length - cleanLocal.length);
+
+    if (duplicatesRemoved > 0) {
+      const cleanStr = JSON.stringify(cleanLocal);
+      safeSetLocalStorage(KEYS.STUDENTS, cleanStr);
+      idbDelete(KEYS.STUDENTS).catch(() => {});
+      notifyStorageUpdated(true);
+    }
+
+    return {
+      success: true,
+      reconciled: duplicatesRemoved > 0,
+      fromCache: true,
+      localCountBefore: rawLocal.length,
+      cloudCount: cleanLocal.length,
+      purgedCount: 0,
+      purgedStudentIds: [],
+      duplicatesRemoved,
+      lastSyncTime: formatTime(lastStudentsCloudVerifiedAt),
+      students: cleanLocal,
+      message: duplicatesRemoved > 0
+        ? `${duplicatesRemoved} entri duplikat lokal dibersihkan. Total Siswa: ${cleanLocal.length}.`
+        : 'Data siswa sudah terverifikasi dengan Cloud Firestore.',
+    };
+  }
+
+  if (isFirestoreQuotaExceeded()) {
+    const rawLocal = readRawLocalStudentsWithoutMutation();
+    const cleanLocal = deduplicateStudents(rawLocal);
+    return {
+      success: false,
+      reconciled: false,
+      fromCache: true,
+      localCountBefore: rawLocal.length,
+      cloudCount: cleanLocal.length,
+      purgedCount: 0,
+      purgedStudentIds: [],
+      duplicatesRemoved: Math.max(0, rawLocal.length - cleanLocal.length),
+      lastSyncTime: formatTime(nowMs),
+      students: cleanLocal,
+      message: 'Kuota harian Firestore tercapai; menggunakan data lokal terdeduplikasi.',
+    };
+  }
+
+  ongoingStudentReconcilePromise = (async (): Promise<StudentReconciliationResult> => {
+    try {
+      const rawLocal = readRawLocalStudentsWithoutMutation();
+      const cleanLocal = deduplicateStudents(rawLocal);
+      const duplicatesRemoved = Math.max(0, rawLocal.length - cleanLocal.length);
+
+      const cloudDoc = await withTimeout(readCloudDocument(KEYS.STUDENTS), 10000, null);
+      if (!cloudDoc || typeof cloudDoc.data !== 'string') {
+        // Offline atau dokumen belum tersedia di Cloud: tetap rapikan duplikasi lokal tanpa menghapus data lokal sah
+        if (duplicatesRemoved > 0) {
+          safeSetLocalStorage(KEYS.STUDENTS, JSON.stringify(cleanLocal));
+          idbDelete(KEYS.STUDENTS).catch(() => {});
+          notifyStorageUpdated(true);
+        }
+        return {
+          success: false,
+          reconciled: duplicatesRemoved > 0,
+          fromCache: true,
+          localCountBefore: rawLocal.length,
+          cloudCount: cleanLocal.length,
+          purgedCount: 0,
+          purgedStudentIds: [],
+          duplicatesRemoved,
+          lastSyncTime: formatTime(Date.now()),
+          students: cleanLocal,
+          message: 'Tidak dapat memverifikasi daftar siswa dari Cloud Firestore (mode offline/cache).',
+        };
+      }
+
+      let parsedCloud: unknown = null;
+      try {
+        parsedCloud = JSON.parse(cloudDoc.data);
+      } catch {
+        return {
+          success: false,
+          reconciled: false,
+          fromCache: true,
+          localCountBefore: rawLocal.length,
+          cloudCount: cleanLocal.length,
+          purgedCount: 0,
+          purgedStudentIds: [],
+          duplicatesRemoved,
+          lastSyncTime: formatTime(Date.now()),
+          students: cleanLocal,
+          message: 'Format dokumen siswa Cloud tidak valid.',
+        };
+      }
+
+      if (!Array.isArray(parsedCloud)) {
+        return {
+          success: false,
+          reconciled: false,
+          fromCache: true,
+          localCountBefore: rawLocal.length,
+          cloudCount: cleanLocal.length,
+          purgedCount: 0,
+          purgedStudentIds: [],
+          duplicatesRemoved,
+          lastSyncTime: formatTime(Date.now()),
+          students: cleanLocal,
+          message: 'Snapshot siswa Cloud bukan berupa daftar.',
+        };
+      }
+
+      const cleanCloud = deduplicateStudents(parsedCloud as Student[]);
+      const cloudIdSet = new Set<string>();
+      const cloudNisnSet = new Set<string>();
+      cleanCloud.forEach((s) => {
+        const idKey = String(s.id || '').trim();
+        const nisnKey = getNormalizedNisnKey(s.nisn);
+        if (idKey) cloudIdSet.add(idKey);
+        if (nisnKey) cloudNisnSet.add(nisnKey);
+      });
+
+      // Deteksi entri phantom / usang di cache lokal yang sudah tidak ada di Cloud Firestore
+      const purgedStudentIds: string[] = [];
+      cleanLocal.forEach((localStudent) => {
+        const idKey = String(localStudent.id || '').trim();
+        const nisnKey = getNormalizedNisnKey(localStudent.nisn);
+        const existsInCloud = (idKey && cloudIdSet.has(idKey)) || (nisnKey && cloudNisnSet.has(nisnKey));
+        if (!existsInCloud) {
+          purgedStudentIds.push(idKey || nisnKey || localStudent.name);
+        }
+      });
+
+      // Rekonsiliasi ketat berdasarkan Cloud Firestore sebagai satu-satunya sumber kebenaran
+      const authoritativeStudents = mergeStudentLists(cleanLocal, cleanCloud, { cloudAuthoritative: true });
+      const authoritativeStr = JSON.stringify(authoritativeStudents);
+      const currentRawStr = typeof window !== 'undefined' ? localStorage.getItem(KEYS.STUDENTS) : null;
+      const purgedCount = purgedStudentIds.length;
+      const hasChanges = currentRawStr !== authoritativeStr || purgedCount > 0 || duplicatesRemoved > 0;
+
+      if (hasChanges) {
+        safeSetLocalStorage(KEYS.STUDENTS, authoritativeStr);
+        safeSetLocalStorage(KEYS.STUDENTS + '_updatedAt', String(cloudDoc.updatedAt || Date.now()));
+        lastSavedStringCache[KEYS.STUDENTS] = authoritativeStr;
+        setPersistedDocHash(KEYS.STUDENTS, computeFastHash(authoritativeStr));
+        // Bersihkan cache IndexedDB usang jika pernah tersimpan
+        idbDelete(KEYS.STUDENTS).catch(() => {});
+        notifyStorageUpdated(true);
+      }
+
+      lastStudentsCloudVerifiedAt = Date.now();
+      const syncTimeStr = formatTime(lastStudentsCloudVerifiedAt);
+
+      const message =
+        purgedCount > 0 || duplicatesRemoved > 0
+          ? `Cache usang dibersihkan (${purgedCount} siswa non-cloud${duplicatesRemoved > 0 ? `, ${duplicatesRemoved} duplikat` : ''}). Total Siswa Cloud: ${authoritativeStudents.length}.`
+          : `Data siswa terverifikasi sesuai Cloud Firestore (${authoritativeStudents.length} siswa aktif).`;
+
+      return {
+        success: true,
+        reconciled: hasChanges,
+        fromCache: false,
+        localCountBefore: rawLocal.length,
+        cloudCount: authoritativeStudents.length,
+        purgedCount,
+        purgedStudentIds,
+        duplicatesRemoved,
+        lastSyncTime: syncTimeStr,
+        students: authoritativeStudents,
+        message,
+      };
+    } catch (err: any) {
+      console.warn('[Student Cloud Reconcile] Gagal rekonsiliasi siswa dengan Cloud:', err);
+      const cleanLocal = deduplicateStudents(readRawLocalStudentsWithoutMutation());
+      return {
+        success: false,
+        reconciled: false,
+        fromCache: true,
+        localCountBefore: cleanLocal.length,
+        cloudCount: cleanLocal.length,
+        purgedCount: 0,
+        purgedStudentIds: [],
+        duplicatesRemoved: 0,
+        lastSyncTime: formatTime(Date.now()),
+        students: cleanLocal,
+        message: err?.message || 'Gagal memverifikasi data siswa dari Cloud Firestore.',
+      };
+    } finally {
+      ongoingStudentReconcilePromise = null;
+    }
+  })();
+
+  return ongoingStudentReconcilePromise;
 }
 
 export function mergeClassLists(local: SchoolClass[], cloud: SchoolClass[]): SchoolClass[] {
@@ -3179,7 +3543,7 @@ export function mergeSchoolProfile(local: SchoolProfile, cloud: SchoolProfile): 
 }
 
 // Comprehensive multi-device smart synchronization (Concurrent & High-Speed)
-export async function smartSyncAndMergeAllWithCloud(isInitialBoot: boolean = false): Promise<{ success: boolean; studentCount: number; message: string }> {
+export async function smartSyncAndMergeAllWithCloud(isInitialBoot: boolean = false): Promise<{ success: boolean; studentCount: number; purgedStudentsCount?: number; duplicatesRemoved?: number; message: string }> {
   try {
     setCloudSyncStatus('syncing');
 
@@ -3228,22 +3592,49 @@ export async function smartSyncAndMergeAllWithCloud(isInitialBoot: boolean = fal
     safeSetLocalStorage(KEYS.PROFILE, profileStr);
     safeSetLocalStorage(KEYS.PROFILE + '_updatedAt', String(profileUpdatedAt));
 
-    // Step B: Students & Non-Blocking Merging
+    // Step B: Students (Cloud Firestore Authoritative — otomatis purge cache lokal usang & duplikat)
     let cloudStudents: Student[] = [];
-    if (studentCloud && studentCloud.data) {
+    let hasAuthoritativeCloudStudents = false;
+    if (studentCloud && typeof studentCloud.data === 'string') {
       try {
-        cloudStudents = JSON.parse(studentCloud.data);
+        const parsedCloudStudents = JSON.parse(studentCloud.data);
+        if (Array.isArray(parsedCloudStudents)) {
+          cloudStudents = parsedCloudStudents;
+          hasAuthoritativeCloudStudents = true;
+        }
       } catch (e) {
         console.warn('[Sync] Student parse error:', e);
       }
     }
-    const currentLocalStudents = getStudents();
-    const mergedStudents = mergeStudentLists(currentLocalStudents, cloudStudents);
-    const optimizedStudents = mergedStudents;
+    const rawLocalStudentsBeforeSync = readRawLocalStudentsWithoutMutation();
+    const currentLocalStudents = deduplicateStudents(rawLocalStudentsBeforeSync);
+    const duplicatesRemovedCount = Math.max(0, rawLocalStudentsBeforeSync.length - currentLocalStudents.length);
+    const optimizedStudents = mergeStudentLists(currentLocalStudents, cloudStudents, {
+      cloudAuthoritative: hasAuthoritativeCloudStudents,
+    });
+
+    let purgedStudentsCount = 0;
+    if (hasAuthoritativeCloudStudents) {
+      const authoritativeIdSet = new Set(optimizedStudents.map(s => String(s.id || '').trim()).filter(Boolean));
+      const authoritativeNisnSet = new Set(optimizedStudents.map(s => getNormalizedNisnKey(s.nisn)).filter(Boolean));
+      currentLocalStudents.forEach((localStd) => {
+        const idKey = String(localStd.id || '').trim();
+        const nisnKey = getNormalizedNisnKey(localStd.nisn);
+        const stillInCloud = (idKey && authoritativeIdSet.has(idKey)) || (nisnKey && authoritativeNisnSet.has(nisnKey));
+        if (!stillInCloud) purgedStudentsCount++;
+      });
+    }
+
     const studentsJsonStr = JSON.stringify(optimizedStudents);
-    const studentUpdatedAt = Math.max(Number(studentCloud?.updatedAt || 0), prevLocalTimestamps[KEYS.STUDENTS] || 0);
+    const studentUpdatedAt = hasAuthoritativeCloudStudents
+      ? Number(studentCloud?.updatedAt || now)
+      : Math.max(Number(studentCloud?.updatedAt || 0), prevLocalTimestamps[KEYS.STUDENTS] || 0);
     safeSetLocalStorage(KEYS.STUDENTS, studentsJsonStr);
     safeSetLocalStorage(KEYS.STUDENTS + '_updatedAt', String(studentUpdatedAt));
+    if (hasAuthoritativeCloudStudents) {
+      lastStudentsCloudVerifiedAt = Date.now();
+      idbDelete(KEYS.STUDENTS).catch(() => {});
+    }
 
     // Step C: Classes & Teachers
     let cloudClasses: SchoolClass[] = [];
@@ -3561,7 +3952,11 @@ export async function smartSyncAndMergeAllWithCloud(isInitialBoot: boolean = fal
     return {
       success: true,
       studentCount: optimizedStudents.length,
-      message: `Berhasil menyinkronkan! Total ${optimizedStudents.length} siswa dan seluruh data sekolah sekarang tersinkron di Cloud dan semua perangkat.`
+      purgedStudentsCount,
+      duplicatesRemoved: duplicatesRemovedCount,
+      message: purgedStudentsCount > 0 || duplicatesRemovedCount > 0
+        ? `Tersinkron! ${purgedStudentsCount} cache siswa usang${duplicatesRemovedCount > 0 ? ` & ${duplicatesRemovedCount} duplikat` : ''} dibersihkan. Total Siswa Cloud: ${optimizedStudents.length}.`
+        : `Berhasil menyinkronkan! Total ${optimizedStudents.length} siswa aktif terverifikasi di Cloud.`
     };
   } catch (err: any) {
     console.error('[Smart Sync Error]:', err);
@@ -3569,6 +3964,8 @@ export async function smartSyncAndMergeAllWithCloud(isInitialBoot: boolean = fal
     return {
       success: false,
       studentCount: getStudents().length,
+      purgedStudentsCount: 0,
+      duplicatesRemoved: 0,
       message: `Gagal sinkronisasi: ${err?.message || 'Periksa koneksi internet.'}`
     };
   }
@@ -3648,13 +4045,10 @@ export async function forceUploadAllToCloud(): Promise<{ success: boolean; error
           } catch {}
         } else if (key === KEYS.STUDENTS) {
           try {
-            const cloudDoc = await withTimeout(readCloudDocument(KEYS.STUDENTS), 4000, null);
-            if (cloudDoc && cloudDoc.data) {
-              const cloudStd = typeof cloudDoc.data === 'string' ? JSON.parse(cloudDoc.data) : cloudDoc.data;
-              const localStd = JSON.parse(raw);
-              if (Array.isArray(cloudStd) && Array.isArray(localStd)) {
-                finalDataToUpload = JSON.stringify(mergeStudentLists(localStd, cloudStd));
-              }
+            const localStd = JSON.parse(raw);
+            if (Array.isArray(localStd)) {
+              // Saat admin secara eksplisit mengunggah data lokal ke Cloud, pastikan terdeduplikasi ketat (tanpa duplikat/ghost)
+              finalDataToUpload = JSON.stringify(deduplicateStudents(localStd));
             }
           } catch {}
         }
@@ -3740,11 +4134,13 @@ export async function forceDownloadAllFromCloud(): Promise<{ success: boolean; e
             const cloudStudents = JSON.parse(cloudDoc.data);
             if (Array.isArray(cloudStudents)) {
               const localStudents = getStudents();
-              const mergedStudents = mergeStudentLists(localStudents, cloudStudents);
-              const mergedStr = JSON.stringify(mergedStudents);
-              safeSetLocalStorage(key, mergedStr);
+              const reconciledStudents = mergeStudentLists(localStudents, cloudStudents, { cloudAuthoritative: true });
+              const reconciledStr = JSON.stringify(reconciledStudents);
+              safeSetLocalStorage(key, reconciledStr);
               safeSetLocalStorage(key + '_updatedAt', String(cloudDoc.updatedAt || Date.now()));
-              lastSavedStringCache[key] = mergedStr;
+              lastSavedStringCache[key] = reconciledStr;
+              lastStudentsCloudVerifiedAt = Date.now();
+              idbDelete(KEYS.STUDENTS).catch(() => {});
             } else {
               safeSetLocalStorage(key, cloudDoc.data);
               safeSetLocalStorage(key + '_updatedAt', String(cloudDoc.updatedAt || Date.now()));
@@ -4020,9 +4416,16 @@ export async function quickSyncAuthCredentials(): Promise<boolean> {
     if (sDoc?.data) {
       try {
         const cloudS = typeof sDoc.data === 'string' ? JSON.parse(sDoc.data) : sDoc.data;
-        const localS = getStudents();
-        const mergedS = mergeStudentLists(localS, cloudS);
-        safeSetLocalStorage(KEYS.STUDENTS, JSON.stringify(mergedS));
+        if (Array.isArray(cloudS)) {
+          const localS = getStudents();
+          const reconciledS = mergeStudentLists(localS, cloudS, { cloudAuthoritative: true });
+          const reconciledStr = JSON.stringify(reconciledS);
+          safeSetLocalStorage(KEYS.STUDENTS, reconciledStr);
+          safeSetLocalStorage(KEYS.STUDENTS + '_updatedAt', String(sDoc.updatedAt || Date.now()));
+          lastSavedStringCache[KEYS.STUDENTS] = reconciledStr;
+          lastStudentsCloudVerifiedAt = Date.now();
+          idbDelete(KEYS.STUDENTS).catch(() => {});
+        }
       } catch {
         safeSetLocalStorage(KEYS.STUDENTS, sDoc.data);
       }
@@ -4095,7 +4498,7 @@ export async function initialLoadSyncFromCloud(role?: UserRole): Promise<{ succe
 }
 
 let lastRefreshCloudTime = 0;
-let ongoingRefreshCloudPromise: Promise<{ success: boolean; message: string; lastSyncTime: string; attendanceCount: number }> | null = null;
+let ongoingRefreshCloudPromise: Promise<{ success: boolean; message: string; lastSyncTime: string; attendanceCount: number; studentCount?: number; purgedStudentsCount?: number; duplicatesRemoved?: number }> | null = null;
 const AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000; // Cooldown 5 menit untuk auto-refresh saat pindah tab/fokus
 
 /**
@@ -4103,7 +4506,7 @@ const AUTO_REFRESH_COOLDOWN_MS = 5 * 60 * 1000; // Cooldown 5 menit untuk auto-r
  * - Jika force === false (pindah tab / window focus), jalankan maksimal 1 kali tiap 5 menit (0 Read di dalam cooldown!)
  * - Jika force === true (klik tombol manual), jalankan langsung (deduplikasi 3 detik jika double-click)
  */
-export async function refreshCloudData(force: boolean = true): Promise<{ success: boolean; message: string; lastSyncTime: string; attendanceCount: number }> {
+export async function refreshCloudData(force: boolean = true): Promise<{ success: boolean; message: string; lastSyncTime: string; attendanceCount: number; studentCount?: number; purgedStudentsCount?: number; duplicatesRemoved?: number }> {
   const nowMs = Date.now();
 
   if (ongoingRefreshCloudPromise) {
@@ -4117,6 +4520,9 @@ export async function refreshCloudData(force: boolean = true): Promise<{ success
       message: 'Menggunakan cache lokal terbaru (hemat kuota Firestore).',
       lastSyncTime: timeStr,
       attendanceCount: getAttendanceRecords().length,
+      studentCount: getStudents().length,
+      purgedStudentsCount: 0,
+      duplicatesRemoved: 0,
     };
   }
 
@@ -4127,6 +4533,9 @@ export async function refreshCloudData(force: boolean = true): Promise<{ success
       message: 'Data baru saja disegarkan.',
       lastSyncTime: timeStr,
       attendanceCount: getAttendanceRecords().length,
+      studentCount: getStudents().length,
+      purgedStudentsCount: 0,
+      duplicatesRemoved: 0,
     };
   }
 
@@ -4143,6 +4552,9 @@ export async function refreshCloudData(force: boolean = true): Promise<{ success
         message: res.message,
         lastSyncTime: timeStr,
         attendanceCount: count,
+        studentCount: res.studentCount,
+        purgedStudentsCount: res.purgedStudentsCount || 0,
+        duplicatesRemoved: res.duplicatesRemoved || 0,
       };
     } finally {
       ongoingRefreshCloudPromise = null;
@@ -4649,13 +5061,12 @@ export function getStudents(): Student[] {
   try {
     const parsed = JSON.parse(data);
     if (!Array.isArray(parsed)) return [];
-    const isDemo = (s: Student) => DEMO_STUDENT_IDS.has(s.id) || (!!s.nisn && DEMO_STUDENT_NISNS.has(s.nisn.trim()));
-    if (parsed.some(s => !isDemo(s)) && parsed.some(isDemo)) {
-      const cleaned = parsed.filter(s => !isDemo(s));
+    const cleaned = deduplicateStudents(parsed);
+    if (cleaned.length !== parsed.length) {
       safeSetLocalStorage(KEYS.STUDENTS, JSON.stringify(cleaned));
-      return cleaned;
+      idbDelete(KEYS.STUDENTS).catch(() => {});
     }
-    return parsed;
+    return cleaned;
   } catch {
     return [];
   }
@@ -4663,11 +5074,13 @@ export function getStudents(): Student[] {
 
 export function saveStudents(students: Student[], instant: boolean = false): void {
   const now = Date.now();
-  const dataStr = JSON.stringify(students);
+  const cleanStudents = deduplicateStudents(Array.isArray(students) ? students : []);
+  const dataStr = JSON.stringify(cleanStudents);
   safeSetLocalStorage(KEYS.STUDENTS, dataStr);
   safeSetLocalStorage(KEYS.STUDENTS + '_updatedAt', String(now));
+  idbDelete(KEYS.STUDENTS).catch(() => {});
   notifyStorageUpdated();
-  syncToCloud(KEYS.STUDENTS, students, instant || students.length === 0, now);
+  syncToCloud(KEYS.STUDENTS, cleanStudents, instant || cleanStudents.length === 0, now);
 }
 
 export function deleteAllStudents(): void {

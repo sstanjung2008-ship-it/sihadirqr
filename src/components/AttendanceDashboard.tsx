@@ -10,7 +10,8 @@ import {
   CharacterPredicateSettings,
   UserSession,
   SchoolProfile,
-  AttendanceAuditLog
+  AttendanceAuditLog,
+  Assignment
 } from '../types';
 import { 
   Users, 
@@ -55,7 +56,9 @@ import {
   ChevronsLeft,
   ChevronsRight,
   ShieldAlert,
-  Upload
+  Upload,
+  ClipboardList,
+  ExternalLink
 } from 'lucide-react';
 import { BulkAlpaManagementModal } from './BulkAlpaManagementModal';
 import { BulkReturnManagementModal, BulkReturnUpdatePayload } from './BulkReturnManagementModal';
@@ -71,9 +74,17 @@ import {
   getCloudSyncStatus,
   calculateAttendanceStatus,
   getLateCutoffTime,
-  getAttendanceAuditLogs
+  getAttendanceAuditLogs,
+  deduplicateStudents,
+  reconcileStudentsWithCloud
 } from '../lib/storage';
 import { exportStudentCharacterDetailPdf, exportDashboardAttendanceExcel } from '../lib/exportUtils';
+import {
+  fetchAssignmentsForClass,
+  formatWitaDisplayDate,
+  getSafeExternalHref,
+  resolveStudentClassId
+} from '../lib/assignments';
 
 interface AttendanceDashboardProps {
   students: Student[];
@@ -167,18 +178,51 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     return new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
   });
 
+  // Rekonsiliasi satu kali saat Dasbor dimuat (hemat kuota Spark Free Tier — tanpa polling latar belakang):
+  // Memverifikasi daftar siswa lokal terhadap Cloud Firestore & otomatis purge cache siswa usang/phantom.
+  useEffect(() => {
+    let isCancelled = false;
+    reconcileStudentsWithCloud({ force: false })
+      .then((res) => {
+        if (isCancelled) return;
+        if (res.success && res.lastSyncTime) {
+          setLastRefreshedAt(res.lastSyncTime);
+        }
+        if (res.purgedCount > 0 || res.duplicatesRemoved > 0) {
+          setCloudSyncFeedback(res.message);
+          setTimeout(() => {
+            if (!isCancelled) setCloudSyncFeedback(null);
+          }, 6000);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isCancelled = true;
+    };
+  }, []);
+
   const handleManualCloudRefresh = async () => {
     setIsRefreshingCloud(true);
     setCloudSyncFeedback(null);
     try {
-      const res = await refreshCloudData(true);
-      if (res.success) {
-        setLastRefreshedAt(res.lastSyncTime);
-        setCloudSyncFeedback(`Data scan hadir & pulang terbaru berhasil diperbarui (${res.lastSyncTime} WITA)`);
+      const cloudRes = await refreshCloudData(true);
+      if (cloudRes.success) {
+        setLastRefreshedAt(cloudRes.lastSyncTime);
+        const purged = cloudRes.purgedStudentsCount || 0;
+        const dupes = cloudRes.duplicatesRemoved || 0;
+        if (purged > 0 || dupes > 0) {
+          setCloudSyncFeedback(
+            `Cache usang dibersihkan (${purged} siswa non-cloud${dupes > 0 ? `, ${dupes} duplikat` : ''}). Total Siswa Cloud: ${cloudRes.studentCount ?? authoritativeStudents.length} (${cloudRes.lastSyncTime} WITA).`
+          );
+        } else {
+          setCloudSyncFeedback(
+            `Data Cloud tersinkron (${cloudRes.studentCount ?? authoritativeStudents.length} siswa aktif terverifikasi • ${cloudRes.lastSyncTime} WITA)`
+          );
+        }
       } else {
-        setCloudSyncFeedback(res.message || 'Gagal menyinkronkan data dari Cloud');
+        setCloudSyncFeedback(cloudRes.message || 'Gagal menyinkronkan data dari Cloud');
       }
-      setTimeout(() => setCloudSyncFeedback(null), 4500);
+      setTimeout(() => setCloudSyncFeedback(null), 5000);
     } catch {
       setCloudSyncFeedback('Gagal menyinkronkan data Cloud.');
       setTimeout(() => setCloudSyncFeedback(null), 4500);
@@ -187,11 +231,16 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     }
   };
 
+  const refreshParentAssignmentsRef = React.useRef<((force?: boolean) => Promise<void>) | null>(null);
+
   const handleParentRefresh = async () => {
     setIsRefreshingParent(true);
     setParentRefreshNotice(null);
     try {
-      const res = await refreshParentChildAttendance(true);
+      const [res] = await Promise.all([
+        refreshParentChildAttendance(true),
+        refreshParentAssignmentsRef.current ? refreshParentAssignmentsRef.current(true) : Promise.resolve(),
+      ]);
       setParentRefreshNotice(res.message);
       setLastRefreshedAt(res.lastSyncTime);
       setTimeout(() => setParentRefreshNotice(null), 4000);
@@ -210,7 +259,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
       setIsExportingExcel(true);
       exportDashboardAttendanceExcel({
         schoolProfile,
-        students,
+        students: authoritativeStudents,
         records: attendanceRecords,
         selectedDate,
         selectedClassFilter,
@@ -296,13 +345,18 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     return undefined;
   }, [studentDateStatusMap]);
 
-  // Base student list based on role/class filter & search
+  // Authoritative deduplicated active students (strictly keyed by unique studentId & normalized NISN)
+  const authoritativeStudents = useMemo(() => {
+    return deduplicateStudents(students);
+  }, [students]);
+
+  // Base student list based on role/class filter & search (strictly derived from deduplicated authoritative students)
   const filteredStudents = useMemo(() => {
-    let list = students;
+    let list = authoritativeStudents;
     if (currentRole === 'PARENT' && selectedChildId) {
-      list = students.filter(s => s.id === selectedChildId);
+      list = authoritativeStudents.filter(s => s.id === selectedChildId);
     } else if (selectedClassFilter !== 'ALL') {
-      list = students.filter(s => s.className === selectedClassFilter);
+      list = authoritativeStudents.filter(s => s.className === selectedClassFilter);
     }
 
     const q = deferredSearchQuery.trim().toLowerCase();
@@ -318,13 +372,11 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     if (selectedEntryStatusFilter !== 'ALL') {
       list = list.filter(std => {
         const rec = getRecordForStudent(std);
+        const normalizedStatus = rec ? String(rec.status || '').trim().toUpperCase() : '';
         if (selectedEntryStatusFilter === 'BELUM_ABSEN') {
-          return !rec;
+          return !normalizedStatus || !['HADIR', 'TERLAMBAT', 'SAKIT', 'IZIN', 'ALPA'].includes(normalizedStatus);
         }
-        if (selectedEntryStatusFilter === 'ALPA') {
-          return rec?.status === 'ALPA';
-        }
-        return rec?.status === selectedEntryStatusFilter;
+        return normalizedStatus === selectedEntryStatusFilter;
       });
     }
 
@@ -347,7 +399,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
       (a.name || '').localeCompare(b.name || '', 'id', { numeric: true, sensitivity: 'base' })
     );
   }, [
-    students,
+    authoritativeStudents,
     currentRole,
     selectedChildId,
     selectedClassFilter,
@@ -365,7 +417,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     return filteredStudents.slice(start, start + pageSize);
   }, [filteredStudents, currentPage, pageSize]);
 
-  // Calculate statistics for selected date
+  // Calculate mathematically consistent statistics strictly against deduplicated authoritative students
   const {
     totalStudentsCount,
     countHadir,
@@ -376,14 +428,15 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     countPulang,
     countBelumAbsen,
     totalPresent,
+    totalRecordedInScope,
     countBelumPulang,
     attendanceRate
   } = useMemo(() => {
-    let baseStudentsForStats = students;
+    let baseStudentsForStats = authoritativeStudents;
     if (currentRole === 'PARENT' && selectedChildId) {
-      baseStudentsForStats = students.filter(s => s.id === selectedChildId);
+      baseStudentsForStats = authoritativeStudents.filter(s => s.id === selectedChildId);
     } else if (selectedClassFilter !== 'ALL') {
-      baseStudentsForStats = students.filter(s => s.className === selectedClassFilter);
+      baseStudentsForStats = authoritativeStudents.filter(s => s.className === selectedClassFilter);
     }
 
     const totalStudents = baseStudentsForStats.length;
@@ -398,13 +451,13 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
 
     baseStudentsForStats.forEach(std => {
       const rec = getRecordForStudent(std);
-      if (!rec) {
-        belumAbsen++;
-      } else if (rec.status === 'HADIR') hadir++;
-      else if (rec.status === 'TERLAMBAT') terlambat++;
-      else if (rec.status === 'SAKIT') sakit++;
-      else if (rec.status === 'IZIN') izin++;
-      else if (rec.status === 'ALPA') alpa++;
+      const normalizedStatus = rec ? String(rec.status || '').trim().toUpperCase() : '';
+      if (normalizedStatus === 'HADIR') hadir++;
+      else if (normalizedStatus === 'TERLAMBAT') terlambat++;
+      else if (normalizedStatus === 'SAKIT') sakit++;
+      else if (normalizedStatus === 'IZIN') izin++;
+      else if (normalizedStatus === 'ALPA') alpa++;
+      else belumAbsen++;
 
       if (rec && (rec.returnTime || rec.returnStatus === 'PULANG' || rec.returnStatus === 'PULANG_TEPAT' || rec.returnStatus === 'PULANG_CEPAT')) {
         pulang++;
@@ -412,6 +465,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
     });
 
     const present = hadir + terlambat;
+    const recordedInScope = hadir + terlambat + sakit + izin + alpa;
     const belum = Math.max(0, totalStudents - pulang);
     const rate = totalStudents > 0 ? Math.round((present / totalStudents) * 100) : 0;
 
@@ -425,10 +479,11 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
       countPulang: pulang,
       countBelumAbsen: belumAbsen,
       totalPresent: present,
+      totalRecordedInScope: recordedInScope,
       countBelumPulang: belum,
       attendanceRate: rate
     };
-  }, [students, currentRole, selectedChildId, selectedClassFilter, getRecordForStudent]);
+  }, [authoritativeStudents, currentRole, selectedChildId, selectedClassFilter, getRecordForStudent]);
 
   // Hitung batas waktu toleransi keterlambatan secara dinamis dari profil sekolah (07:00 WITA + 35 menit = 07:35 WITA)
   const { cutoffTimeStr, startTimeStr, toleranceMinutes } = React.useMemo(() => {
@@ -456,8 +511,48 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
   // Selected child for Parent Role
   const targetStudent = useMemo(() => {
     if (currentRole !== 'PARENT') return null;
-    return students.find(s => s.id === selectedChildId) || filteredStudents[0] || null;
-  }, [currentRole, students, selectedChildId, filteredStudents]);
+    return authoritativeStudents.find(s => s.id === selectedChildId) || filteredStudents[0] || null;
+  }, [currentRole, authoritativeStudents, selectedChildId, filteredStudents]);
+
+  // Scoped on-demand assignments for Orang Tua (Parent) based on linked student's class
+  const resolvedParentClass = useMemo(
+    () => resolveStudentClassId(targetStudent, classes),
+    [targetStudent, classes]
+  );
+  const [parentAssignments, setParentAssignments] = useState<Assignment[]>([]);
+  const [isLoadingParentAssignments, setIsLoadingParentAssignments] = useState<boolean>(false);
+
+  const loadParentAssignments = useCallback(
+    async (force: boolean = false) => {
+      if (currentRole !== 'PARENT') return;
+      if (!resolvedParentClass.classId && !resolvedParentClass.className) {
+        setParentAssignments([]);
+        return;
+      }
+      setIsLoadingParentAssignments(true);
+      try {
+        const items = await fetchAssignmentsForClass(
+          resolvedParentClass.classId,
+          resolvedParentClass.className,
+          { force }
+        );
+        setParentAssignments(items);
+      } catch {
+        // Pertahankan data terakhir jika offline
+      } finally {
+        setIsLoadingParentAssignments(false);
+      }
+    },
+    [currentRole, resolvedParentClass.classId, resolvedParentClass.className]
+  );
+
+  refreshParentAssignmentsRef.current = loadParentAssignments;
+
+  useEffect(() => {
+    if (currentRole === 'PARENT') {
+      loadParentAssignments(false);
+    }
+  }, [currentRole, loadParentAssignments]);
 
   // Child's attendance record for the selected date
   const childRecord = useMemo(() => {
@@ -885,6 +980,136 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
                     </p>
                   </div>
                 </button>
+              </div>
+
+              {/* PILIHAN TUGAS & UJIAN SISWA (GOOGLE FORM SESUAI KELAS) */}
+              <div className="mt-4 rounded-3xl p-4 sm:p-5 backdrop-blur-xl bg-white/85 border border-indigo-200/80 shadow-sm space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-2xl bg-gradient-to-tr from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-md shadow-indigo-500/20 shrink-0">
+                      <ClipboardList className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-xs sm:text-sm font-black text-slate-900">
+                          Pilihan Tugas &amp; Ujian
+                        </h4>
+                        <span className="bg-indigo-100 text-indigo-700 text-[10px] font-extrabold px-2 py-0.5 rounded-full border border-indigo-200">
+                          Kelas {resolvedParentClass.className || targetStudent?.className || '-'}
+                        </span>
+                        {parentAssignments.length > 0 && (
+                          <span className="bg-emerald-100 text-emerald-700 text-[10px] font-extrabold px-2 py-0.5 rounded-full border border-emerald-200">
+                            {parentAssignments.length} Aktif
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 font-medium">
+                        Ketuk tombol tugas di bawah untuk langsung membuka Google Form ulangan/tugas anak.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => loadParentAssignments(true)}
+                    disabled={isLoadingParentAssignments}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+                    title="Periksa tugas terbaru untuk kelas anak Anda"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingParentAssignments ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingParentAssignments ? 'Memuat...' : 'Cek Tugas'}</span>
+                  </button>
+                </div>
+
+                {isLoadingParentAssignments && parentAssignments.length === 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {[1, 2].map((skeleton) => (
+                      <div
+                        key={skeleton}
+                        className="h-16 rounded-2xl bg-slate-100 animate-pulse border border-slate-200/70"
+                      />
+                    ))}
+                  </div>
+                ) : parentAssignments.length === 0 ? (
+                  <div className="rounded-2xl bg-slate-50/90 border border-dashed border-slate-300 px-4 py-4 text-center">
+                    <p className="text-xs font-bold text-slate-600">
+                      Belum ada tugas atau ulangan aktif untuk Kelas{' '}
+                      {resolvedParentClass.className || targetStudent?.className || '-'}.
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Tugas dari Guru akan muncul otomatis di sini saat tersedia.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {parentAssignments.map((assignment) => {
+                      const safeHref = getSafeExternalHref(assignment.formUrl);
+                      if (!safeHref) return null;
+
+                      const accentStyle =
+                        assignment.examType === 'Ulangan Harian'
+                          ? {
+                              card: 'border-emerald-200/90 hover:border-emerald-400 bg-gradient-to-br from-emerald-50/70 via-white to-white',
+                              icon: 'from-emerald-500 to-teal-600 shadow-emerald-500/20',
+                              badge: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+                              cta: 'text-emerald-700 group-hover:text-emerald-800',
+                            }
+                          : assignment.examType === 'Ulangan Mid'
+                          ? {
+                              card: 'border-amber-200/90 hover:border-amber-400 bg-gradient-to-br from-amber-50/70 via-white to-white',
+                              icon: 'from-amber-500 to-orange-600 shadow-amber-500/20',
+                              badge: 'bg-amber-100 text-amber-800 border-amber-200',
+                              cta: 'text-amber-700 group-hover:text-amber-800',
+                            }
+                          : {
+                              card: 'border-indigo-200/90 hover:border-indigo-400 bg-gradient-to-br from-indigo-50/70 via-white to-white',
+                              icon: 'from-indigo-500 to-violet-600 shadow-indigo-500/20',
+                              badge: 'bg-indigo-100 text-indigo-800 border-indigo-200',
+                              cta: 'text-indigo-700 group-hover:text-indigo-800',
+                            };
+
+                      return (
+                        <a
+                          key={assignment.id}
+                          href={safeHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`group rounded-2xl p-3.5 border shadow-2xs hover:shadow-md transition-all duration-150 flex items-center justify-between gap-3 active:scale-[0.99] ${accentStyle.card}`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-10 h-10 rounded-xl bg-gradient-to-tr text-white flex items-center justify-center shadow-sm shrink-0 group-hover:scale-105 transition-transform ${accentStyle.icon}`}
+                            >
+                              <BookOpen className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-xs font-black text-slate-900 leading-snug break-words">
+                                {assignment.subject} &mdash; {assignment.examType}
+                              </p>
+                              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                <span
+                                  className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border ${accentStyle.badge}`}
+                                >
+                                  Google Form
+                                </span>
+                                <span className="text-[10px] text-slate-500 font-medium truncate">
+                                  {assignment.createdBy} &bull; {formatWitaDisplayDate(assignment.createdAt)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className={`flex items-center gap-1 text-[11px] font-extrabold shrink-0 ${accentStyle.cta}`}
+                          >
+                            <span className="hidden sm:inline">Buka</span>
+                            <ExternalLink className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                          </div>
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1691,76 +1916,96 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
 
 
 
-          {/* Overview Stat Cards Grid for Admin / Teacher */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 sm:gap-4">
+          {/* Overview Stat Cards Grid for Admin / Teacher — 100% reconciled with Cloud Firestore Total Siswa */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-9 gap-3">
             {/* Total Siswa */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-indigo-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Total Siswa</span>
-                <Users className="w-4 h-4 text-indigo-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Total Siswa</span>
+                <Users className="w-4 h-4 text-indigo-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-indigo-600">{totalStudentsCount}</div>
-              <p className="text-[11px] text-indigo-500 font-medium mt-1">Terdaftar</p>
+              <div className="text-2xl sm:text-3xl font-black text-indigo-600">{totalStudentsCount}</div>
+              <p className="text-[11px] text-indigo-500 font-medium mt-1">Aktif Cloud</p>
             </div>
 
             {/* Hadir Tepat Waktu */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Tepat Waktu</span>
-                <CheckCircle2 className="w-4 h-4 text-blue-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Hadir</span>
+                <CheckCircle2 className="w-4 h-4 text-blue-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-blue-600">{countHadir}</div>
+              <div className="text-2xl sm:text-3xl font-black text-blue-600">{countHadir}</div>
               <p className="text-[11px] text-blue-500 font-medium mt-1">Scan ≤ {cutoffTimeStr}</p>
             </div>
 
             {/* Terlambat */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Terlambat</span>
-                <Clock className="w-4 h-4 text-amber-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Terlambat</span>
+                <Clock className="w-4 h-4 text-amber-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-amber-500">{countTerlambat}</div>
+              <div className="text-2xl sm:text-3xl font-black text-amber-500">{countTerlambat}</div>
               <p className="text-[11px] text-amber-600 font-medium mt-1">Scan &gt; {cutoffTimeStr}</p>
             </div>
 
             {/* Sakit */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Sakit</span>
-                <HeartPulse className="w-4 h-4 text-rose-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Sakit</span>
+                <HeartPulse className="w-4 h-4 text-rose-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-rose-500">{countSakit}</div>
+              <div className="text-2xl sm:text-3xl font-black text-rose-500">{countSakit}</div>
               <p className="text-[11px] text-rose-500 font-medium mt-1">Surat Dokter</p>
             </div>
 
             {/* Izin */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Izin</span>
-                <FileText className="w-4 h-4 text-sky-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Izin</span>
+                <FileText className="w-4 h-4 text-sky-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-sky-500">{countIzin}</div>
+              <div className="text-2xl sm:text-3xl font-black text-sky-500">{countIzin}</div>
               <p className="text-[11px] text-sky-600 font-medium mt-1">Surat Ortu</p>
             </div>
 
-            {/* Sudah Pulang */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            {/* Alpa */}
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">Sudah Pulang</span>
-                <Home className="w-4 h-4 text-emerald-600" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Alpa</span>
+                <XCircle className="w-4 h-4 text-red-600 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-emerald-600">{countPulang}</div>
+              <div className="text-2xl sm:text-3xl font-black text-red-600">{countAlpa}</div>
+              <p className="text-[11px] text-red-500 font-medium mt-1">Tanpa Ket.</p>
+            </div>
+
+            {/* Belum Scan */}
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
+              <div className="flex items-center justify-between text-slate-500 mb-1">
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Belum Scan</span>
+                <UserX className="w-4 h-4 text-slate-500 shrink-0" />
+              </div>
+              <div className="text-2xl sm:text-3xl font-black text-slate-600">{countBelumAbsen}</div>
+              <p className="text-[11px] text-slate-500 font-medium mt-1">Belum Absen</p>
+            </div>
+
+            {/* Sudah Pulang */}
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
+              <div className="flex items-center justify-between text-slate-500 mb-1">
+                <span className="text-[11px] font-semibold uppercase tracking-wide">Sudah Pulang</span>
+                <Home className="w-4 h-4 text-emerald-600 shrink-0" />
+              </div>
+              <div className="text-2xl sm:text-3xl font-black text-emerald-600">{countPulang}</div>
               <p className="text-[11px] text-emerald-600 font-medium mt-1">Scan Pulang</p>
             </div>
 
             {/* Kehadiran Rate */}
-            <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm relative overflow-hidden">
+            <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm relative overflow-hidden">
               <div className="flex items-center justify-between text-slate-500 mb-1">
-                <span className="text-xs font-semibold uppercase tracking-wide">% Kehadiran</span>
-                <TrendingUp className="w-4 h-4 text-emerald-500" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide">% Kehadiran</span>
+                <TrendingUp className="w-4 h-4 text-emerald-500 shrink-0" />
               </div>
-              <div className="text-3xl font-black text-emerald-600">{attendanceRate}%</div>
-              <p className="text-[11px] text-emerald-600 font-medium mt-1">Rata-rata Hari Ini</p>
+              <div className="text-2xl sm:text-3xl font-black text-emerald-600">{attendanceRate}%</div>
+              <p className="text-[11px] text-emerald-600 font-medium mt-1">{totalPresent} / {totalStudentsCount}</p>
             </div>
           </div>
         </>
@@ -1786,7 +2031,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
             </div>
             <div className="flex items-center gap-2">
               <span className="text-xs text-indigo-700 bg-indigo-50 font-bold px-3 py-1 rounded-full border border-indigo-100">
-                {dateRecords.length} Sudah Scan ({countHadir} Tepat Waktu • {countTerlambat} Terlambat)
+                {totalRecordedInScope} / {totalStudentsCount} Tercatat ({countHadir} Hadir • {countTerlambat} Terlambat • {countBelumAbsen} Belum Scan)
               </span>
             </div>
           </div>
@@ -2105,7 +2350,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
         <BulkAlpaManagementModal
           isOpen={showBulkAlpaModal}
           onClose={() => setShowBulkAlpaModal(false)}
-          students={students}
+          students={authoritativeStudents}
           classes={classes}
           attendanceRecords={attendanceRecords}
           initialDate={selectedDate}
@@ -2128,7 +2373,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
         <BulkReturnManagementModal
           isOpen={showBulkReturnModal}
           onClose={() => setShowBulkReturnModal(false)}
-          students={students}
+          students={authoritativeStudents}
           classes={classes}
           attendanceRecords={attendanceRecords}
           initialDate={selectedDate}
@@ -2146,7 +2391,7 @@ export const AttendanceDashboard: React.FC<AttendanceDashboardProps> = ({
         <ImportAttendanceExcelModal
           isOpen={showImportExcelModal}
           onClose={() => setShowImportExcelModal(false)}
-          students={students}
+          students={authoritativeStudents}
           classes={classes}
           attendanceRecords={attendanceRecords}
           selectedDate={selectedDate}

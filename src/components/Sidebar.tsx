@@ -26,7 +26,8 @@ import {
   Cloud,
   CloudCheck,
   RefreshCw,
-  UserCircle
+  UserCircle,
+  ClipboardList
 } from 'lucide-react';
 import { getCloudSyncStatus, CloudSyncStatus, getStudents, getLeaveRequests, getAttendanceRecords, getTeachers, getStudentCharacterLogs, getSchoolClasses, getLocalDateString, refreshParentChildAttendance } from '../lib/storage';
 import { MultiDeviceSyncModal } from './MultiDeviceSyncModal';
@@ -310,6 +311,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'dashboard', label: 'Absensi Hari Ini', icon: UserCheck, desc: 'Dashboard presensi kelas' },
         { id: 'scanner', label: 'Scan QR Presensi', icon: ScanLine, desc: 'Scan QR manual siswa' },
         { id: 'learning', label: 'Fitur Pembelajaran', icon: BookOpen, desc: 'Jurnal KBM & keaktifan siswa' },
+        { id: 'assignments', label: 'Tugas', icon: ClipboardList, desc: 'Kelola tugas & link Google Form' },
         { id: 'character_points', label: 'Nilai Karakter', icon: Award, desc: 'Poin & bukti foto karakter' },
         { id: 'analytics', label: 'Analitik & AI', icon: Sparkles, desc: 'Laporan AI & grafik tren' },
         { id: 'leaves', label: 'Persetujuan Izin', icon: FileText, desc: 'Persetujuan wali murid', badge: unreadLeavesCount },
@@ -323,6 +325,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       { id: 'dashboard', label: 'Dasbor Presensi', icon: BarChart3, desc: 'Ringkasan & statistik utama' },
       { id: 'scanner', label: 'Pos Scan QR', icon: ScanLine, desc: 'Pemindai barcode/QR harian' },
       { id: 'learning', label: 'Jurnal Pembelajaran', icon: BookOpen, desc: 'Rekap KBM & keaktifan kelas' },
+      { id: 'assignments', label: 'Tugas', icon: ClipboardList, desc: 'Kelola tugas & link Google Form' },
       { id: 'character_input', label: 'Input Karakter Siswa', icon: Sparkles, desc: 'Master data & bobot karakter (+/-)' },
       { id: 'character_points', label: 'Nilai Karakter', icon: Award, desc: 'Poin & bukti foto karakter' },
       { id: 'analytics', label: 'Analitik & AI', icon: Sparkles, desc: 'Laporan AI & grafik tren' },

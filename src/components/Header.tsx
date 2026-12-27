@@ -15,7 +15,8 @@ import {
   BarChart3,
   Clock,
   UserCircle,
-  Sparkles
+  Sparkles,
+  ClipboardList
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -66,6 +67,7 @@ export const Header: React.FC<HeaderProps> = ({
       return [
         { id: 'dashboard', label: 'Absensi Kelas Hari Ini', icon: UserCheck },
         { id: 'scanner', label: 'Scan QR', icon: ScanLine },
+        { id: 'assignments', label: 'Tugas', icon: ClipboardList },
         { id: 'leaves', label: 'Persetujuan Izin', icon: MessageSquare, badge: unreadLeavesCount },
         { id: 'recap', label: 'Rekap Laporan', icon: FileText },
         { id: 'account', label: 'Akun Guru', icon: UserCircle },
@@ -76,6 +78,7 @@ export const Header: React.FC<HeaderProps> = ({
     return [
       { id: 'dashboard', label: 'Dasbor', icon: BarChart3 },
       { id: 'scanner', label: 'Scan QR', icon: ScanLine },
+      { id: 'assignments', label: 'Tugas', icon: ClipboardList },
       { id: 'teachers', label: 'Database Guru & TU', icon: UserCheck },
       { id: 'students', label: 'Database Siswa', icon: Users },
       { id: 'classes', label: 'Data Kelas', icon: Building2 },

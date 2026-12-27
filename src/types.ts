@@ -519,6 +519,27 @@ export interface GeneratedModulAjar {
   };
 }
 
+// ---------------- FITUR TUGAS & UJIAN (GOOGLE FORM) ----------------
+
+export type AssignmentExamType =
+  | 'Ulangan Harian'
+  | 'Ulangan Mid'
+  | 'Ulangan Semester';
+
+export interface Assignment {
+  id: string;
+  subject: string;
+  examType: AssignmentExamType;
+  classIds: string[];
+  classNames?: string[];
+  formUrl: string;
+  createdBy: string;
+  createdByUid?: string;
+  createdByRole?: 'ADMIN' | 'TEACHER';
+  createdAt: string; // WITA (Asia/Makassar) ISO timestamp
+  updatedAt?: number;
+}
+
 
 
 

@@ -20,6 +20,7 @@ import {
   saveSchoolProfile,
   getStudents, 
   saveStudents,
+  deduplicateStudents,
   getSchoolClasses, 
   saveSchoolClasses,
   getAttendanceRecords, 
@@ -101,6 +102,7 @@ const CharacterInputView = React.lazy(() => import('./components/CharacterInputV
 const CharacterPointsView = React.lazy(() => import('./components/CharacterPointsView').then(m => ({ default: m.CharacterPointsView })));
 const ParentAccountView = React.lazy(() => import('./components/ParentAccountView').then(m => ({ default: m.ParentAccountView })));
 const TeacherAccountView = React.lazy(() => import('./components/TeacherAccountView').then(m => ({ default: m.TeacherAccountView })));
+const AssignmentsView = React.lazy(() => import('./components/AssignmentsView').then(m => ({ default: m.AssignmentsView })));
 
 const ViewLoadingFallback: React.FC = () => (
   <div className="flex flex-col items-center justify-center p-12 min-h-[45vh] text-center">
@@ -111,7 +113,7 @@ const ViewLoadingFallback: React.FC = () => (
 );
 
 const VALID_TABS = [
-  'scanner', 'dashboard', 'analytics', 'learning',
+  'scanner', 'dashboard', 'analytics', 'learning', 'assignments',
   'teachers', 'students', 'classes', 'leaves', 'account', 'idcard',
   'discipline_rules', 'character_input', 'character_points', 'recap', 'settings'
 ];
@@ -241,6 +243,7 @@ export default function App() {
         import('./components/CharacterInputView');
         import('./components/StudentDirectoryView');
         import('./components/LearningJournalView');
+        import('./components/AssignmentsView');
         import('./components/TeacherDirectoryView');
       } catch {
         // Ignore preload errors
@@ -1385,13 +1388,13 @@ export default function App() {
 
   // Student CRUD
   const handleAddStudent = (newStudent: Student) => {
-    const updated = [newStudent, ...students];
+    const updated = deduplicateStudents([newStudent, ...students]);
     setStudentsState(updated);
     saveStudents(updated, true);
   };
 
   const handleBatchAddStudents = (newStudents: Student[], newClasses?: SchoolClass[]) => {
-    const updated = [...newStudents, ...students];
+    const updated = deduplicateStudents([...newStudents, ...students]);
     setStudentsState(updated);
     saveStudents(updated, true);
 
@@ -1407,7 +1410,7 @@ export default function App() {
   };
 
   const handleUpdateStudent = (updatedStudent: Student) => {
-    const updated = students.map(s => s.id === updatedStudent.id ? updatedStudent : s);
+    const updated = deduplicateStudents(students.map(s => s.id === updatedStudent.id ? updatedStudent : s));
     setStudentsState(updated);
     saveStudents(updated, true);
   };
@@ -2085,6 +2088,16 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'assignments' && (currentRole === 'ADMIN' || currentRole === 'TEACHER') && (
+            <AssignmentsView
+              classes={classes}
+              currentRole={currentRole}
+              userSession={userSession}
+              currentTeacher={currentTeacher}
+              schoolProfile={schoolProfile}
+            />
+          )}
+
           {activeTab === 'teachers' && (
             <TeacherDirectoryView
               teachers={teachers}
@@ -2254,6 +2267,7 @@ export default function App() {
           {(!VALID_TABS.includes(activeTab) ||
             (activeTab === 'settings' && currentRole !== 'ADMIN') ||
             (activeTab === 'teachers' && currentRole !== 'ADMIN') ||
+            (activeTab === 'assignments' && currentRole !== 'ADMIN' && currentRole !== 'TEACHER') ||
             (activeTab === 'students' && currentRole === 'PARENT') ||
             (activeTab === 'classes' && currentRole === 'PARENT') ||
             (activeTab === 'character_input' && currentRole === 'PARENT')

@@ -94,6 +94,37 @@
         "scannerDeviceId": { "type": "string", "description": "Device ID" }
       },
       "required": ["id", "recordId", "studentId", "date", "modifiedByUserId", "modifiedByName", "modifiedByRole", "timestamp"]
+    },
+    "Assignment": {
+      "title": "Assignment",
+      "description": "Class-targeted Google Form assignment or exam (Ulangan Harian, Mid, Semester)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique assignment ID" },
+        "subject": { "type": "string", "description": "Mata pelajaran name" },
+        "examType": {
+          "type": "string",
+          "enum": ["Ulangan Harian", "Ulangan Mid", "Ulangan Semester"],
+          "description": "Exam or assessment type"
+        },
+        "classIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Checked SchoolClass IDs targeted by this assignment"
+        },
+        "classNames": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Human-readable class names for display and fallback matching"
+        },
+        "formUrl": { "type": "string", "description": "Validated https:// Google Form URL" },
+        "createdBy": { "type": "string", "description": "Creator display name" },
+        "createdByUid": { "type": "string", "description": "Creator identifier or UID" },
+        "createdByRole": { "type": "string", "enum": ["ADMIN", "TEACHER"], "description": "Creator role" },
+        "createdAt": { "type": "string", "description": "WITA (Asia/Makassar) ISO timestamp" },
+        "updatedAt": { "type": "number", "description": "Epoch ms of last update" }
+      },
+      "required": ["id", "subject", "examType", "classIds", "formUrl", "createdBy", "createdAt"]
     }
   },
   "firestore": {
@@ -112,6 +143,10 @@
     "/audit_logs/{logId}": {
       "schema": "AttendanceAuditLog",
       "description": "Audit trail of manual attendance modifications"
+    },
+    "/assignments/{assignmentId}": {
+      "schema": "Assignment",
+      "description": "Google Form assignments and exams scoped by classIds"
     }
   }
 }

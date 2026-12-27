@@ -87,6 +87,23 @@ service cloud.firestore {
         && (!('totalChunks' in data) || (data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 50));
     }
 
+    // Helper validasi dokumen tugas (assignments): memaksa URL https:// dan skema valid
+    function isValidAssignment(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && data.examType in ['Ulangan Harian', 'Ulangan Mid', 'Ulangan Semester']
+        && data.classIds is list && data.classIds.size() >= 1 && data.classIds.size() <= 50
+        && data.classIds[0] is string && data.classIds[0].size() > 0
+        && data.formUrl is string && data.formUrl.size() >= 12 && data.formUrl.size() <= 2048
+        && data.formUrl.matches('^https://.*')
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 160
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64
+        && (!('classNames' in data) || (data.classNames is list && data.classNames.size() <= 50))
+        && (!('createdByRole' in data) || data.createdByRole in ['ADMIN', 'TEACHER'])
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && (!('updatedAt' in data) || data.updatedAt is number);
+    }
+
     // ===============================================================
     // ATURAN KOLEKSI PRESENSI SISWA (attendance_records & sihadir_attendance_records)
     // ===============================================================
@@ -181,6 +198,23 @@ service cloud.firestore {
       allow read: if isTeacherOrAdmin();
       allow create: if isValidId(logId);
       allow update, delete: if false; // Mutlak immutable
+    }
+
+    // ===============================================================
+    // ATURAN KOLEKSI TUGAS & UJIAN GOOGLE FORM (assignments)
+    // ===============================================================
+    match /assignments/{assignmentId} {
+      // Admin, Guru, dan Orang Tua dapat membaca tugas (query scoped array-contains classId)
+      allow read: if isTeacherOrAdmin() || isSignedIn() || request.auth == null;
+
+      // Admin & Guru berwenang membuat/memperbarui tugas dengan validasi skema & URL https://
+      allow create, update: if isValidId(assignmentId)
+        && isValidAssignment(incoming())
+        && (isTeacherOrAdmin() || (request.auth == null && incoming().createdByRole in ['ADMIN', 'TEACHER']));
+
+      // Admin & Guru berwenang menghapus tugas
+      allow delete: if isValidId(assignmentId)
+        && (isTeacherOrAdmin() || (request.auth == null && existing().createdByRole in ['ADMIN', 'TEACHER']));
     }
 
     // Aturan fallback
